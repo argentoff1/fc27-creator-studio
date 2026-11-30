@@ -416,6 +416,17 @@ def find_score_changes(video_path, duration_seconds):
             else f"Нет двух одинаковых полных чтений ({vote_total} доступных)"
         )
 
+        # Для времени события используем первое распознанное появление нового
+        # счёта, а не более поздний момент, когда голосование набрало два чтения.
+        observed_event_time = vote_time
+        if voted_score is not None and vote_time is not None:
+            earlier_observations = [
+                value for value in score_observations.get(voted_score, [])
+                if (confirmed_time or 0.0) < value <= vote_time
+            ]
+            if earlier_observations:
+                observed_event_time = min(earlier_observations)
+
         if voted_score is None:
             decision = "ожидание подтверждения цифр"
             decision_detail = (
@@ -466,7 +477,7 @@ def find_score_changes(video_path, duration_seconds):
                     old_text = f"{confirmed_score[0]}:{confirmed_score[1]}"
                     new_text = f"{voted_score[0]}:{voted_score[1]}"
                     interval_start = confirmed_time or 0.0
-                    interval_end = vote_time
+                    interval_end = observed_event_time
                     interval_text = (
                         f"; интервал подтверждения "
                         f"{int(interval_start // 60):02d}:"
@@ -476,21 +487,21 @@ def find_score_changes(video_path, duration_seconds):
                     )
 
                     candidates.append({
-                        "timestamp": vote_time,
+                        "timestamp": observed_event_time,
                         "duration": duration_seconds,
                         "kind": (
                             f"Гол: счёт ARG {old_text} → {new_text}"
                             f"{interval_text}"
                         ),
-                        "start": max(0.0, vote_time - 18.0),
-                        "end": min(duration_seconds, vote_time + 18.0),
+                        "start": max(0.0, observed_event_time - 18.0),
+                        "end": min(duration_seconds, observed_event_time + 18.0),
                         "source": "scoreboard",
                         "goal_count": 1,
                         "score_interval_start": interval_start,
                         "score_interval_end": interval_end,
                     })
                     confirmed_score = voted_score
-                    confirmed_time = vote_time
+                    confirmed_time = observed_event_time
                     last_retry_score = None
                 else:
                     # Если оба соперника успели забить по голу между двумя
@@ -521,7 +532,7 @@ def find_score_changes(video_path, duration_seconds):
                             )
                             recovery_path = [
                                 (intermediate_score, intermediate_time),
-                                (voted_score, vote_time),
+                                (voted_score, observed_event_time),
                             ]
 
                     if recovery_path:
