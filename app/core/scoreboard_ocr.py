@@ -194,7 +194,7 @@ def _read_score(frame_path):
 
 
 def _vote_score(recent_reads):
-    """Подтверждает целую пару счёта, не смешивая цифры из разных кадров."""
+    """Подтверждает последнее наблюдаемое значение, не удерживая устаревший счёт."""
     valid_reads = [
         (timestamp, score)
         for timestamp, score in recent_reads
@@ -203,19 +203,21 @@ def _vote_score(recent_reads):
     if len(valid_reads) < 2:
         return None, [], 0, len(valid_reads)
 
-    counts = Counter(score for _, score in valid_reads)
-    score, count = counts.most_common(1)[0]
+    # Приоритет у последнего распознанного счёта: после реального гола
+    # старое значение ещё несколько секунд может оставаться в окне.
+    latest_score = valid_reads[-1][1]
+    latest_time = valid_reads[-1][0]
     supporting_times = [
-        timestamp for timestamp, value in valid_reads if value == score
+        timestamp
+        for timestamp, score in valid_reads
+        if score == latest_score and latest_time - timestamp <= 5.0
     ]
+    count = len(supporting_times)
 
-    # Требуем два одинаковых полных счёта в коротком интервале.
-    # Не используем процент от всех чтений: старые/ошибочные кадры
-    # не должны подавлять два свежих одинаковых результата.
-    if count < 2 or supporting_times[-1] - supporting_times[0] > 5.0:
+    if count < 2:
         return None, supporting_times, count, len(valid_reads)
 
-    return score, supporting_times, count, len(valid_reads)
+    return latest_score, supporting_times, count, len(valid_reads)
 
 
 def find_score_changes(video_path, duration_seconds):
@@ -299,6 +301,8 @@ def find_score_changes(video_path, duration_seconds):
     # Храним последние 7 секунд; голосуем за полную пару счёта,
     # а не за верхнюю и нижнюю цифры независимо.
     recent_reads = deque(maxlen=7)
+    score_observations = {}
+    last_retry_score = None
     diagnostic_rows = []
     decision_rows = []
 
@@ -346,7 +350,10 @@ def find_score_changes(video_path, duration_seconds):
                 or (delta_top == 1 and delta_bottom == 0)
                 or (delta_top == 0 and delta_bottom == 1)
             )
-            if not transition_is_valid:
+            # Резервный OCR запускается один раз на каждое новое ошибочное
+            # значение, а не каждую секунду, пока оно остаётся в окне голосования.
+            if not transition_is_valid and voted_score != last_retry_score:
+                last_retry_score = voted_score
                 rows_to_retry = []
                 if delta_top != 0:
                     rows_to_retry.append("top")
@@ -391,6 +398,12 @@ def find_score_changes(video_path, duration_seconds):
                     voted_score, supporting_times, vote_count, vote_total = (
                         _vote_score(recent_reads)
                     )
+
+        # Храним распознанные полные значения на протяжении всего матча.
+        # Это позволяет восстановить промежуточный счёт, если один переход
+        # не удалось подтвердить в моменте, но он был хотя бы раз замечен.
+        if score is not None:
+            score_observations.setdefault(score, []).append(timestamp)
 
         vote_time = None
         if voted_score is not None:
@@ -478,15 +491,85 @@ def find_score_changes(video_path, duration_seconds):
                     })
                     confirmed_score = voted_score
                     confirmed_time = vote_time
+                    last_retry_score = None
                 else:
-                    decision = "переход отклонён"
-                    decision_detail = (
-                        f"Недопустимый переход "
-                        f"{confirmed_score[0]}:{confirmed_score[1]} → "
-                        f"{voted_score[0]}:{voted_score[1]} "
-                        f"(дельта {arg_delta:+d}:{opponent_delta:+d}); "
-                        f"{vote_description}. Подтверждённый счёт сохранён."
-                    )
+                    # Если оба соперника успели забить по голу между двумя
+                    # устойчивыми счётами, ищем реально замеченный OCR
+                    # промежуточный счёт и восстанавливаем оба перехода.
+                    recovery_path = []
+                    if (
+                        arg_delta == 1
+                        and opponent_delta == 1
+                        and vote_time is not None
+                    ):
+                        possible_intermediates = [
+                            (confirmed_score[0] + 1, confirmed_score[1]),
+                            (confirmed_score[0], confirmed_score[1] + 1),
+                        ]
+                        observed_intermediates = []
+                        for intermediate in possible_intermediates:
+                            times = [
+                                value for value in score_observations.get(intermediate, [])
+                                if (confirmed_time or 0.0) < value <= vote_time
+                            ]
+                            if times:
+                                observed_intermediates.append((min(times), intermediate))
+
+                        if observed_intermediates:
+                            intermediate_time, intermediate_score = min(
+                                observed_intermediates, key=lambda item: item[0]
+                            )
+                            recovery_path = [
+                                (intermediate_score, intermediate_time),
+                                (voted_score, vote_time),
+                            ]
+
+                    if recovery_path:
+                        for next_score, event_time in recovery_path:
+                            old_score = confirmed_score
+                            old_text = f"{old_score[0]}:{old_score[1]}"
+                            new_text = f"{next_score[0]}:{next_score[1]}"
+                            interval_start = confirmed_time or 0.0
+                            interval_text = (
+                                f"; интервал подтверждения "
+                                f"{int(interval_start // 60):02d}:"
+                                f"{int(interval_start % 60):02d}–"
+                                f"{int(event_time // 60):02d}:"
+                                f"{int(event_time % 60):02d}"
+                            )
+                            candidates.append({
+                                "timestamp": event_time,
+                                "duration": duration_seconds,
+                                "kind": (
+                                    f"Гол: счёт ARG {old_text} → {new_text}"
+                                    f"{interval_text}; восстановлено по истории OCR"
+                                ),
+                                "start": max(0.0, event_time - 18.0),
+                                "end": min(duration_seconds, event_time + 18.0),
+                                "source": "scoreboard",
+                                "goal_count": 1,
+                                "score_interval_start": interval_start,
+                                "score_interval_end": event_time,
+                            })
+                            confirmed_score = next_score
+                            confirmed_time = event_time
+
+                        last_retry_score = None
+                        decision = "ПЕРЕХОДЫ ВОССТАНОВЛЕНЫ ПО ИСТОРИИ OCR"
+                        decision_detail = (
+                            f"Восстановлена последовательность до "
+                            f"{voted_score[0]}:{voted_score[1]}; "
+                            f"{vote_description}"
+                        )
+                    else:
+                        decision = "переход отклонён"
+                        decision_detail = (
+                            f"Недопустимый переход "
+                            f"{confirmed_score[0]}:{confirmed_score[1]} → "
+                            f"{voted_score[0]}:{voted_score[1]} "
+                            f"(дельта {arg_delta:+d}:{opponent_delta:+d}); "
+                            f"{vote_description}. Подтверждённый счёт сохранён."
+                        )
 
         decision_rows.append([
             f"{timestamp:.1f}", raw_text.replace("\n", " | "),
