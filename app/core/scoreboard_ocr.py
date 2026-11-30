@@ -17,8 +17,8 @@ TESSERACT_PATH = Path(
 DIGIT_PATTERN = re.compile(r"[0-9Oo]")
 
 
-def _prepare_digit_crop(frame_path, row_name):
-    """Готовит отдельную увеличенную область верхней или нижней цифры."""
+def _prepare_digit_crop(frame_path, row_name, variant="primary"):
+    """Готовит область цифры; alternate использует бинаризацию для перепроверки."""
     image = QImage(str(frame_path))
     if image.isNull():
         raise ValueError(f"Не удалось открыть изображение: {frame_path}")
@@ -26,8 +26,6 @@ def _prepare_digit_crop(frame_path, row_name):
     width = image.width()
     height = image.height()
 
-    # Исходный кадр — квадратная вырезка табло, увеличенная FFmpeg в 8 раз.
-    # Цифры находятся справа от эмблем, одна над другой.
     x = round(width * 0.36)
     crop_width = round(width * 0.25)
     if row_name == "top":
@@ -41,26 +39,41 @@ def _prepare_digit_crop(frame_path, row_name):
     if digit_crop.isNull():
         raise ValueError(f"Не удалось вырезать {row_name} цифру")
 
-    scaled = digit_crop.scaled(
-        850,
-        950,
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
+    if variant == "alternate":
+        # Второй вариант сохраняет исходные пропорции и убирает полутона.
+        # Бинаризация выполняется на небольшом исходном фрагменте,
+        # до увеличения, чтобы не создавать лишние пиксельные артефакты.
+        digit_crop = digit_crop.convertToFormat(QImage.Format.Format_Grayscale8)
+        for py in range(digit_crop.height()):
+            for px in range(digit_crop.width()):
+                value = digit_crop.pixelColor(px, py).value()
+                digit_crop.setPixelColor(
+                    px, py, Qt.GlobalColor.white if value >= 145
+                    else Qt.GlobalColor.black
+                )
 
-    # Чёрные поля помогают Tesseract отделить цифру от границ табло.
-    padded = QImage(
-        1050,
-        1150,
-        QImage.Format.Format_Grayscale8,
-    )
+        scaled = digit_crop.scaled(
+            850,
+            950,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+    else:
+        scaled = digit_crop.scaled(
+            850,
+            950,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+
+    padded = QImage(1050, 1150, QImage.Format.Format_Grayscale8)
     padded.fill(0)
     painter = QPainter(padded)
     painter.drawImage(100, 100, scaled)
     painter.end()
 
     crop_path = frame_path.with_name(
-        f"_{frame_path.stem}_{row_name}_ocr.png"
+        f"_{frame_path.stem}_{row_name}_{variant}_ocr.png"
     )
     if not padded.save(str(crop_path), "PNG"):
         raise OSError(f"Не удалось сохранить временный кадр: {crop_path}")
@@ -103,15 +116,30 @@ def _run_tesseract_digit(image_path, psm):
     return digit, raw
 
 
-def _read_digit(frame_path, row_name):
-    """Распознаёт изолированную цифру одним быстрым режимом с резервным."""
+def _read_digit(frame_path, row_name, variant="primary"):
+    """Распознаёт цифру; alternate применяется только для сомнительных переходов."""
     crop_path = None
     raw_parts = []
     try:
-        crop_path = _prepare_digit_crop(frame_path, row_name)
+        crop_path = _prepare_digit_crop(frame_path, row_name, variant)
 
-        # PSM 10 рассчитан на одиночный символ. Второй запуск нужен
-        # только если основной режим вообще не распознал цифру.
+        if variant == "alternate":
+            # На резервном проходе сравниваем три режима. При разногласии
+            # не выбираем случайный ответ — возвращаем None.
+            results = []
+            for psm in (10, 13, 8):
+                digit, raw = _run_tesseract_digit(crop_path, psm)
+                raw_parts.append(f"psm{psm}={raw}")
+                if digit is not None:
+                    results.append(digit)
+            if not results:
+                return None, "; ".join(raw_parts), ""
+            counts = Counter(results)
+            digit, count = counts.most_common(1)[0]
+            if count >= 2:
+                return digit, "; ".join(raw_parts), ""
+            return None, "; ".join(raw_parts) + "; нет согласия режимов", ""
+
         digit, raw = _run_tesseract_digit(crop_path, 10)
         raw_parts.append(f"psm10={raw}")
         if digit is not None:
@@ -130,12 +158,18 @@ def _read_digit(frame_path, row_name):
                 pass
 
 
-def _read_score_digits_debug(frame_path):
-    """Распознаёт цифры команд независимо, сохраняя частичные результаты."""
-    top, top_raw, top_error = _read_digit(frame_path, "top")
-    bottom, bottom_raw, bottom_error = _read_digit(frame_path, "bottom")
-    raw_text = f"Верх: [{top_raw}] | Низ: [{bottom_raw}]"
+def _read_score_digits_debug(frame_path, variant="primary", rows=("top", "bottom")):
+    """Распознаёт выбранные цифры и сохраняет диагностический текст."""
+    top = bottom = None
+    top_raw = bottom_raw = ""
+    top_error = bottom_error = ""
 
+    if "top" in rows:
+        top, top_raw, top_error = _read_digit(frame_path, "top", variant)
+    if "bottom" in rows:
+        bottom, bottom_raw, bottom_error = _read_digit(frame_path, "bottom", variant)
+
+    raw_text = f"Верх: [{top_raw}] | Низ: [{bottom_raw}]"
     errors = [error for error in (top_error, bottom_error) if error]
     error_text = " | ".join(errors)
 
@@ -300,6 +334,63 @@ def find_score_changes(video_path, duration_seconds):
         voted_score, supporting_times, vote_count, vote_total = _vote_score(
             recent_reads
         )
+
+        # Если подтверждённый счёт уже известен, перепроверяем только те
+        # цифры, которые образуют невозможный переход. Обычные кадры
+        # проходят прежний быстрый OCR без дополнительных запусков.
+        if confirmed_score is not None and voted_score is not None:
+            delta_top = voted_score[0] - confirmed_score[0]
+            delta_bottom = voted_score[1] - confirmed_score[1]
+            transition_is_valid = (
+                (delta_top == 0 and delta_bottom == 0)
+                or (delta_top == 1 and delta_bottom == 0)
+                or (delta_top == 0 and delta_bottom == 1)
+            )
+            if not transition_is_valid:
+                rows_to_retry = []
+                if delta_top != 0:
+                    rows_to_retry.append("top")
+                if delta_bottom != 0:
+                    rows_to_retry.append("bottom")
+
+                alt_top, alt_bottom, alt_raw, alt_error = (
+                    _read_score_digits_debug(
+                        frame_path,
+                        variant="alternate",
+                        rows=tuple(rows_to_retry),
+                    )
+                )
+                if "top" in rows_to_retry and alt_top is not None:
+                    top_digit = alt_top
+                if "bottom" in rows_to_retry and alt_bottom is not None:
+                    bottom_digit = alt_bottom
+
+                if rows_to_retry:
+                    score = (
+                        (top_digit, bottom_digit)
+                        if top_digit is not None and bottom_digit is not None
+                        else None
+                    )
+                    recent_reads[-1] = (
+                        timestamp,
+                        (top_digit, bottom_digit),
+                    )
+                    raw_text = (
+                        f"{raw_text} | резервная проверка: {alt_raw}"
+                    )
+                    if alt_error:
+                        ocr_error = " | ".join(
+                            part for part in (ocr_error, alt_error) if part
+                        )
+                    diagnostic_rows[-1][2] = raw_text.replace("\n", " | ")
+                    diagnostic_rows[-1][3] = (
+                        "" if score is None else f"{score[0]}:{score[1]}"
+                    )
+                    diagnostic_rows[-1][4] = ocr_error
+
+                    voted_score, supporting_times, vote_count, vote_total = (
+                        _vote_score(recent_reads)
+                    )
 
         vote_time = None
         if voted_score is not None:
