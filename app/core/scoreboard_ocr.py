@@ -104,30 +104,22 @@ def _run_tesseract_digit(image_path, psm):
 
 
 def _read_digit(frame_path, row_name):
-    """Распознаёт одну цифру двумя режимами, третий использует при споре."""
+    """Распознаёт изолированную цифру одним быстрым режимом с резервным."""
     crop_path = None
     raw_parts = []
     try:
         crop_path = _prepare_digit_crop(frame_path, row_name)
-        first, raw_first = _run_tesseract_digit(crop_path, 8)
-        second, raw_second = _run_tesseract_digit(crop_path, 13)
-        raw_parts.extend([f"psm8={raw_first}", f"psm13={raw_second}"])
 
-        if first is not None and first == second:
-            return first, "; ".join(raw_parts), ""
-
-        third, raw_third = _run_tesseract_digit(crop_path, 10)
-        raw_parts.append(f"psm10={raw_third}")
-        votes = [value for value in (first, second, third) if value is not None]
-        if not votes:
-            return None, "; ".join(raw_parts), ""
-
-        counts = Counter(votes)
-        digit, count = counts.most_common(1)[0]
-        if count >= 2:
+        # PSM 10 рассчитан на одиночный символ. Второй запуск нужен
+        # только если основной режим вообще не распознал цифру.
+        digit, raw = _run_tesseract_digit(crop_path, 10)
+        raw_parts.append(f"psm10={raw}")
+        if digit is not None:
             return digit, "; ".join(raw_parts), ""
 
-        return None, "; ".join(raw_parts), ""
+        fallback, fallback_raw = _run_tesseract_digit(crop_path, 8)
+        raw_parts.append(f"psm8={fallback_raw}")
+        return fallback, "; ".join(raw_parts), ""
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         return None, "; ".join(raw_parts), str(error)
     finally:
@@ -167,30 +159,29 @@ def _read_score(frame_path):
     return score
 
 
-def _vote_digit(recent_reads, digit_index):
-    """Голосует за одну цифру в скользящем временном окне."""
+def _vote_score(recent_reads):
+    """Подтверждает целую пару счёта, не смешивая цифры из разных кадров."""
     valid_reads = [
-        (timestamp, values[digit_index])
-        for timestamp, values in recent_reads
-        if values[digit_index] is not None
+        (timestamp, score)
+        for timestamp, score in recent_reads
+        if score[0] is not None and score[1] is not None
     ]
     if len(valid_reads) < 2:
         return None, [], 0, len(valid_reads)
 
-    counts = Counter(value for _, value in valid_reads)
-    digit, count = counts.most_common(1)[0]
-    confidence = count / len(valid_reads)
-
-    # Минимум два независимых кадра. Это позволяет не терять голы,
-    # когда Tesseract уверенно читает табло лишь несколько секунд.
-    # Порог 60% защищает от случайного совпадения двух разных цифр.
-    if count < 2 or confidence < 0.60:
-        return None, [], count, len(valid_reads)
-
+    counts = Counter(score for _, score in valid_reads)
+    score, count = counts.most_common(1)[0]
     supporting_times = [
-        timestamp for timestamp, value in valid_reads if value == digit
+        timestamp for timestamp, value in valid_reads if value == score
     ]
-    return digit, supporting_times, count, len(valid_reads)
+
+    # Требуем два одинаковых полных счёта в коротком интервале.
+    # Не используем процент от всех чтений: старые/ошибочные кадры
+    # не должны подавлять два свежих одинаковых результата.
+    if count < 2 or supporting_times[-1] - supporting_times[0] > 5.0:
+        return None, supporting_times, count, len(valid_reads)
+
+    return score, supporting_times, count, len(valid_reads)
 
 
 def find_score_changes(video_path, duration_seconds):
@@ -271,9 +262,9 @@ def find_score_changes(video_path, duration_seconds):
 
     confirmed_score = None
     confirmed_time = None
-    # 15 секунд позволяют собрать редкие, но устойчивые OCR-чтения,
-    # не смешивая их с показаниями, которые были значительно раньше.
-    recent_reads = deque(maxlen=15)
+    # Храним последние 7 секунд; голосуем за полную пару счёта,
+    # а не за верхнюю и нижнюю цифры независимо.
+    recent_reads = deque(maxlen=7)
     diagnostic_rows = []
     decision_rows = []
 
@@ -306,40 +297,26 @@ def find_score_changes(video_path, duration_seconds):
         decision_detail = ocr_error
 
         recent_reads.append((timestamp, (top_digit, bottom_digit)))
-        top_vote, top_times, top_count, top_total = _vote_digit(
-            recent_reads, 0
-        )
-        bottom_vote, bottom_times, bottom_count, bottom_total = _vote_digit(
-            recent_reads, 1
+        voted_score, supporting_times, vote_count, vote_total = _vote_score(
+            recent_reads
         )
 
-        voted_score = None
         vote_time = None
-        if top_vote is not None and bottom_vote is not None:
-            # Обе цифры должны подтверждаться свежими чтениями, иначе
-            # алгоритм может случайно собрать счёт из разных моментов.
-            latest_top = top_times[-1]
-            latest_bottom = bottom_times[-1]
-            if (
-                timestamp - latest_top <= 3.0
-                and timestamp - latest_bottom <= 3.0
-                and abs(latest_top - latest_bottom) <= 2.0
-            ):
-                voted_score = (top_vote, bottom_vote)
-                vote_time = max(top_times[0], bottom_times[0])
+        if voted_score is not None:
+            vote_time = supporting_times[0]
 
         vote_description = (
-            f"Верх {top_vote if top_vote is not None else '—'} "
-            f"({top_count}/{top_total}); низ "
-            f"{bottom_vote if bottom_vote is not None else '—'} "
-            f"({bottom_count}/{bottom_total})"
+            f"Счёт {voted_score[0]}:{voted_score[1]} "
+            f"({vote_count}/{vote_total})"
+            if voted_score is not None
+            else f"Нет двух одинаковых полных чтений ({vote_total} доступных)"
         )
 
         if voted_score is None:
             decision = "ожидание подтверждения цифр"
             decision_detail = (
-                f"{vote_description}; требуется минимум 2 чтения "
-                "и согласованность цифр по времени"
+                f"{vote_description}; требуется два одинаковых полных "
+                "чтения счёта в пределах 5 секунд"
             )
         elif voted_score == confirmed_score:
             decision = "подтверждён прежний счёт"
@@ -363,8 +340,8 @@ def find_score_changes(video_path, duration_seconds):
                 opponent_delta = voted_score[1] - confirmed_score[1]
                 total_delta = arg_delta + opponent_delta
 
-                # В футбольном матче за одно событие счёт меняется ровно
-                # на один гол одной из команд. Скачки OCR не меняют состояние.
+                # Принимаем только соседний футбольный счёт. Это отсекает
+                # устойчивые, но невозможные OCR-ошибки вроде 4:4.
                 valid_increase = (
                     arg_delta >= 0
                     and opponent_delta >= 0
