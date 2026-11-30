@@ -5,7 +5,7 @@ from collections import Counter, deque
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter
 
 from app.core.media_probe import FFMPEG_PATH, PROJECT_ROOT
 
@@ -48,8 +48,8 @@ def _prepare_digit_crop(frame_path, row_name, variant="primary"):
             for px in range(digit_crop.width()):
                 value = digit_crop.pixelColor(px, py).value()
                 digit_crop.setPixelColor(
-                    px, py, Qt.GlobalColor.white if value >= 145
-                    else Qt.GlobalColor.black
+                    px, py, QColor(255, 255, 255) if value >= 145
+                    else QColor(0, 0, 0)
                 )
 
         scaled = digit_crop.scaled(
