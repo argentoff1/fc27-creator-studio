@@ -1,6 +1,8 @@
 import csv
 import re
+import os
 import subprocess
+import time
 from collections import Counter, deque
 from pathlib import Path
 
@@ -15,6 +17,10 @@ TESSERACT_PATH = Path(
 )
 
 DIGIT_PATTERN = re.compile(r"[0-9Oo]")
+
+# Ограничиваем параллелизм Tesseract и делаем короткую паузу между
+# распознаваниями, чтобы снизить продолжительную нагрузку на CPU.
+OCR_IDLE_DELAY_SECONDS = 0.04
 
 
 def _prepare_digit_crop(frame_path, row_name, variant="primary"):
@@ -89,6 +95,10 @@ def _run_tesseract_digit(image_path, psm):
         "-c", "tessedit_char_whitelist=0123456789Oo",
         "-c", "classify_bln_numeric_mode=1",
     ]
+    ocr_env = os.environ.copy()
+    ocr_env["OMP_THREAD_LIMIT"] = "1"
+    ocr_env["OMP_NUM_THREADS"] = "1"
+
     result = subprocess.run(
         command,
         capture_output=True,
@@ -97,7 +107,12 @@ def _run_tesseract_digit(image_path, psm):
         errors="replace",
         timeout=5,
         check=False,
+        env=ocr_env,
+        creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0),
     )
+    # Небольшой интервал уменьшает долю времени, когда CPU занят
+    # непрерывными запусками OCR. Точность и частота кадров не меняются.
+    time.sleep(OCR_IDLE_DELAY_SECONDS)
     if result.returncode != 0:
         error_text = (result.stderr or "").strip()
         raise RuntimeError(
@@ -267,6 +282,8 @@ def find_score_changes(video_path, duration_seconds):
         str(FFMPEG_PATH),
         "-hide_banner",
         "-loglevel", "error",
+        "-filter_threads", "1",
+        "-threads", "1",
         "-i", str(video_path),
         "-vf", filter_chain,
         "-an",
