@@ -20,7 +20,7 @@ DIGIT_PATTERN = re.compile(r"[0-9Oo]")
 
 # Ограничиваем параллелизм Tesseract и делаем короткую паузу между
 # распознаваниями, чтобы снизить продолжительную нагрузку на CPU.
-OCR_IDLE_DELAY_SECONDS = 0.04
+OCR_IDLE_DELAY_SECONDS = 0.08
 
 
 def _prepare_digit_crop(frame_path, row_name, variant="primary"):
